@@ -8,7 +8,7 @@ distinguere tra immagini simili e diverse
 
 ## File
 
--   <https://www.kaggle.com/datasets/saurabhshahane/soil-texture-dataset/data>
+-   [<https://www.kaggle.com/datasets/saurabhshahane/soil-texture-dataset/data>](https://www.kaggle.com/datasets/jayaprakashpondy/soil-image-dataset)
     :Dataset utilizzato per l\'addestramento finale della rete
 
 -   trainsiamese.py : Training principale della rete Siamese
