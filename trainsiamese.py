@@ -4,10 +4,13 @@ Include:
 - Dataset Siamese per generare coppie di immagini
 - FeatureExtractor (CNN)
 - Modello Lightning con Contrastive Loss
-- Training loop con checkpoint automatici
+- Training loop con checkpoint 
+- Seed per riproducibilità (anche per DataLoader workers e shuffle)
+- Logging CSV + grafici della loss (PNG)
 """
 
 #  TRAINING SIAMESE NETWORK 
+
 
 import os
 import time
@@ -19,7 +22,29 @@ from torchvision import transforms
 from PIL import Image
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint
+from pytorch_lightning.loggers import CSVLogger
+import pandas as pd
+import matplotlib.pyplot as plt
 
+#Riproducibilità
+SEED = 42
+def seed_everything(seed: int = 42):
+    # Seed di Lightning (include torch + random + (se presente) numpy) e seed dei worker
+    pl.seed_everything(seed, workers=True)
+
+    # Determinismo extra
+    torch.use_deterministic_algorithms(True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+def seed_worker(worker_id: int):
+   
+    # Assicura seed riproducibile per ogni DataLoader worker.
+    # Importante perché il Dataset genera coppie con random.* ad ogni __getitem__.
+    
+    worker_seed = SEED + worker_id
+    random.seed(worker_seed)
+    torch.manual_seed(worker_seed)
 
 #  VARIABILI GLOBALI
 CARTELLA_TRAIN = r"Dataset\Train"   #  train
@@ -55,7 +80,7 @@ class SiameseDataset(Dataset):
              if os.path.isdir(os.path.join(root_dir, d))]
         )
 
-        # Dizionario: per ogni classe trova la lista immagini
+        # per ogni classe trova la lista immagini
         self.images_by_class = {
             cls: [os.path.join(cls, f) for f in os.listdir(cls)
                   if f.lower().endswith((".jpg", ".jpeg", ".png"))]
@@ -129,7 +154,7 @@ class FeatureExtractor(nn.Module):
             self.flatten_dim = self.conv(dummy).view(1, -1).size(1)
 
         self.fc = nn.Sequential(
-            nn.Flatten(), #da tensore a vettore.
+            nn.Flatten(), #da tensore a vettore
             nn.Linear(self.flatten_dim, 256), #in_features = canali_finali * altezza * larghezza
             nn.BatchNorm1d(256),
             nn.ReLU(),
@@ -165,7 +190,8 @@ class SiameseNetwork(pl.LightningModule):
                  lr=LEARNING_RATE,
                  margin=MARGINE):
         super().__init__()
-        self.save_hyperparameters()
+        # Ignora gli oggetti che Lightning NON deve salvare nel checkpoint
+        self.save_hyperparameters (ignore=["embedding_net", "loss_fn", "optimizer_cls"])
         self.embedding_net = embedding_net
         self.criterion = loss_fn if loss_fn is not None else ContrastiveLoss(margin)
         self.lr = lr
@@ -184,18 +210,19 @@ class SiameseNetwork(pl.LightningModule):
 
         batch_time = time.time() - start_time  # calcolo tempo batch
 
-        # log della loss e del tempo batch
-        self.log("train_loss", loss)
-        self.log("batch_time", batch_time, prog_bar=True)
+        # Log loss sia per step che per epoca
+        self.log("train_loss", loss, on_step=True, on_epoch=True, prog_bar=True)
+        self.log("batch_time", batch_time, on_step=True, on_epoch=False, prog_bar=True)
 
         return loss
-
-    def validation_step(self, batch, batch_idx):
-        img1, img2, label = batch
-        emb1 = self.forward(img1)
-        emb2 = self.forward(img2)
-        loss = self.criterion(emb1, emb2, label)
-        self.log("val_loss", loss, prog_bar=True)
+    
+   
+    #def validation_step(self, batch, batch_idx):
+        #img1, img2, label = batch
+        #emb1 = self.forward(img1)
+        #emb2 = self.forward(img2)
+        #loss = self.criterion(emb1, emb2, label)
+        #self.log("val_loss", loss, prog_bar=True)
 
     def configure_optimizers(self):
         return self.optimizer_cls(self.parameters(), lr=self.lr, **self.optimizer_kwargs)
@@ -205,9 +232,21 @@ class SiameseNetwork(pl.LightningModule):
 # 5) TRAINING
 
 if __name__ == "__main__":
+    # Seed 
+    seed_everything(SEED)
 
     dataset = SiameseDataset(CARTELLA_TRAIN)
-    loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS, persistent_workers=(NUM_WORKERS>0))
+    # Generatore per rendere riproducibile lo shuffle del DataLoader
+    g = torch.Generator()
+    g.manual_seed(SEED)
+    loader = DataLoader(dataset, 
+                        batch_size=BATCH_SIZE, 
+                        shuffle=True, 
+                        num_workers=NUM_WORKERS, 
+                        persistent_workers=(NUM_WORKERS>0),
+                        worker_init_fn=seed_worker,
+                        generator=g
+                        )
 
     #val_ds = SiameseDataset(CARTELLA_VAL)
     #val_loader = DataLoader(
@@ -225,13 +264,15 @@ if __name__ == "__main__":
         lr=LEARNING_RATE,
         margin=MARGINE)
     
+    # Logger CSV (scrive metrics.csv)
+    logger = CSVLogger(save_dir="logs", name="siamese")
 
     checkpoint = ModelCheckpoint(
         dirpath="checkpoints",
         filename="snet_siamese",
         save_top_k=1,
-        # monitor="val_loss",   # ora monitoriamo la metrica giusta
-        monitor="train_loss",
+        # monitor="val_loss",   # validation
+        monitor="train_loss_epoch",
         mode="min"
     )
 
@@ -239,9 +280,62 @@ if __name__ == "__main__":
         max_epochs=EPOCHS,
         accelerator="cpu",
         callbacks=[checkpoint],
+        logger=logger,
         log_every_n_steps=10
     )
 
      # Addestramento completo con validazione
     #trainer.fit(model, loader, val_loader)
     trainer.fit(model, loader)
+
+
+    #grafici della loss
+    metrics_path = os.path.join(logger.log_dir, "metrics.csv")
+    if not os.path.exists(metrics_path):
+        raise FileNotFoundError(f"Non trovo metrics.csv in: {metrics_path}")
+
+    df = pd.read_csv(metrics_path)
+
+    # 1) Train loss per step + media mobile (SMA)
+    if "train_loss_step" in df.columns:
+        df_steps = df[["step", "train_loss_step"]].dropna()
+
+        window = 50  # finestra media mobile (puoi cambiare)
+        df_steps["train_loss_sma"] = df_steps["train_loss_step"].rolling(
+            window=window, min_periods=1
+        ).mean()
+
+        plt.figure()
+        plt.plot(df_steps["step"], df_steps["train_loss_step"])
+        plt.plot(df_steps["step"], df_steps["train_loss_sma"])
+        plt.xlabel("Step")
+        plt.ylabel("Train Loss")
+        plt.title(f"Train Loss per Step + SMA({window})")
+        plt.grid(True)
+
+        out_path = os.path.join(logger.log_dir, "train_loss_step_smooth.png")
+        plt.savefig(out_path, dpi=300, bbox_inches="tight")
+        plt.close()
+
+        print(f"[OK] Grafico train loss (step + smooth) salvato in: {out_path}")
+    else:
+        print("[ATTENZIONE] Colonna 'train_loss_step' non trovata in metrics.csv (controlla self.log).")
+
+    # 2) Train loss per epoca (pulito per tesi)
+    if "train_loss_epoch" in df.columns:
+        df_epoch = df[["epoch", "train_loss_epoch"]].dropna().drop_duplicates(subset=["epoch"])
+
+        plt.figure()
+        plt.plot(df_epoch["epoch"], df_epoch["train_loss_epoch"], marker="o")
+        plt.xlabel("Epoch")
+        plt.ylabel("Train Loss")
+        plt.title("Training Loss per Epoch (Siamese Network)")
+        plt.grid(True)
+
+        out_path = os.path.join(logger.log_dir, "train_loss_epoch.png")
+        plt.savefig(out_path, dpi=300, bbox_inches="tight")
+        plt.close()
+
+        print(f"[OK] Grafico train loss (epoch) salvato in: {out_path}")
+    else:
+        print("[ATTENZIONE] Colonna 'train_loss_epoch' non trovata in metrics.csv (controlla self.log).")
